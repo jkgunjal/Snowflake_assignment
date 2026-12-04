@@ -1,3 +1,1202 @@
-#!/bin/sh
-# ./evaluate OPTIMIZER  ->  exit 0 if no defects found, non-zero otherwise
-exit 0
+#!/usr/bin/env python3
+"""Evaluator for MiniVM optimizers: ./evaluate OPTIMIZER
+
+Tests any optimizer with interface `OPTIMIZER program.mini schema.json` against
+the MiniVM specification using bin/minivm (or pure-Python minivm_ref fallback
+only when bin/minivm cannot run on the host, e.g. Windows Application Control).
+Exits 0 if no defects are found, non-zero otherwise.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime
+from decimal import Decimal, InvalidOperation
+import json
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import minivm_ref  # noqa: E402
+
+NUM_DEC_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
+REL_TOL = Decimal("1e-6")
+OPT_TIMEOUT_SEC = 1.05
+TOTAL_BUDGET_SEC = 110.0
+
+
+class VMRunner:
+    """Runs MiniVM programs via bin/minivm (preferred) or minivm_ref fallback."""
+
+    def __init__(self, force_ref: bool = False) -> None:
+        self.use_ref = force_ref or os.environ.get("MINIVM_USE_REF") == "1"
+        self.bin_cmd: Optional[List[str]] = None
+        self.fallback_reason: Optional[str] = None
+        if not self.use_ref:
+            self._probe_binary()
+
+    def _probe_binary(self) -> None:
+        bin_dir = ROOT_DIR / "bin"
+        candidates: List[List[str]] = []
+        if os.name == "nt":
+            exe = bin_dir / "minivm-windows-x86_64.exe"
+            if exe.exists():
+                candidates.append([str(exe)])
+            sh_bin = bin_dir / "minivm"
+            if sh_bin.exists():
+                candidates.append(["sh", str(sh_bin)])
+        else:
+            sh_bin = bin_dir / "minivm"
+            if sh_bin.exists():
+                candidates.append([str(sh_bin)])
+
+        if not candidates:
+            self.use_ref = True
+            self.fallback_reason = "bin/minivm not found"
+            return
+
+        with tempfile.TemporaryDirectory() as td:
+            p_path = Path(td) / "probe.mini"
+            d_path = Path(td) / "data.json"
+            p_path.write_text("LOAD x, t.x\nOUT x\n", encoding="utf-8")
+            d_path.write_text(
+                '{"t":{"columns":[{"name":"x","type":"INT"}],"rows":[[1]]}}',
+                encoding="utf-8",
+            )
+            for cmd in candidates:
+                try:
+                    res = subprocess.run(
+                        cmd + [str(p_path), str(d_path)],
+                        capture_output=True,
+                        text=True,
+                        timeout=5.0,
+                    )
+                    if res.returncode == 0:
+                        self.bin_cmd = cmd
+                        return
+                except OSError as e:
+                    self.fallback_reason = f"{cmd[0]} blocked/unavailable ({e})"
+                except Exception as e:
+                    self.fallback_reason = f"{cmd[0]} failed ({e})"
+        self.use_ref = True
+        if not self.fallback_reason:
+            self.fallback_reason = "bin/minivm probe failed"
+
+    def run(self, prog_text: str, data_obj: Dict[str, Any], tmpdir: Path) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        if self.use_ref or self.bin_cmd is None:
+            try:
+                out = minivm_ref.run_program(prog_text, data_obj)
+                return True, out, ""
+            except Exception as e:
+                return False, None, str(e)
+
+        p_path = tmpdir / "prog.mini"
+        d_path = tmpdir / "data.json"
+        p_path.write_text(prog_text, encoding="utf-8")
+        d_path.write_text(json.dumps(data_obj, separators=(",", ":")), encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                self.bin_cmd + [str(p_path), str(d_path)],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+        except subprocess.TimeoutExpired:
+            return False, None, "minivm timed out"
+        if proc.returncode != 0:
+            return False, None, proc.stderr.strip() or f"exit {proc.returncode}"
+        try:
+            return True, json.loads(proc.stdout), ""
+        except json.JSONDecodeError as e:
+            return False, None, f"invalid minivm json: {e}"
+
+
+def run_optimizer(optimizer_path: str, prog_text: str, schema_obj: Dict[str, Any], tmpdir: Path) -> Tuple[bool, str, float, str]:
+    p_path = tmpdir / "in.mini"
+    s_path = tmpdir / "schema.json"
+    p_path.write_text(prog_text, encoding="utf-8")
+    s_path.write_text(json.dumps(schema_obj, separators=(",", ":")), encoding="utf-8")
+
+    cmd = [optimizer_path, str(p_path), str(s_path)]
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=OPT_TIMEOUT_SEC)
+    except OSError:
+        # On Windows, extensionless scripts with python shebang cannot run directly via CreateProcess
+        if os.name == "nt" and Path(optimizer_path).exists():
+            cmd = [sys.executable, optimizer_path, str(p_path), str(s_path)]
+            t0 = time.monotonic()
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=OPT_TIMEOUT_SEC)
+            except subprocess.TimeoutExpired:
+                return False, "", time.monotonic() - t0, "optimizer timed out (>1s)"
+            except Exception as e:
+                return False, "", time.monotonic() - t0, f"optimizer exec error: {e}"
+        else:
+            return False, "", time.monotonic() - t0, "optimizer exec error"
+    except subprocess.TimeoutExpired:
+        return False, "", time.monotonic() - t0, "optimizer timed out (>1s)"
+
+    elapsed = time.monotonic() - t0
+    if elapsed > 1.0:
+        return False, proc.stdout, elapsed, f"optimizer exceeded 1.0s ({elapsed:.3f}s)"
+    if proc.returncode != 0:
+        return False, proc.stdout, elapsed, f"optimizer exited {proc.returncode}: {proc.stderr.strip()}"
+    return True, proc.stdout, elapsed, ""
+
+
+def infer_program_order_and_types(prog_text: str, schema_obj: Dict[str, Any]) -> Tuple[bool, List[str]]:
+    """Determine (requires_order, out_col_types) for the input program."""
+    instrs = minivm_ref.parse_program(prog_text)
+    tbl_types: Dict[Tuple[str, str], str] = {}
+    for tname, tobj in schema_obj.items():
+        tl = tname.lower()
+        for cdef in tobj["columns"]:
+            tbl_types[(tl, cdef["name"].lower())] = cdef["type"]
+
+    # Track orderedness: 'none', 'col', 'idx'
+    order_state: Dict[str, str] = {}
+    reg_type: Dict[str, str] = {}  # INT, NUM, STR, DATE, BOOL, NUMERIC, ANY
+
+    def op_type(op: minivm_ref.Operand) -> str:
+        if op.kind == "lit":
+            if op.value is None:
+                return "NULL"
+            return op.value[0]
+        if op.kind == "reg":
+            return reg_type.get(op.value, "ANY")
+        return "ANY"
+
+    def is_ord(op: minivm_ref.Operand) -> bool:
+        return op.kind == "reg" and order_state.get(op.value, "none") != "none"
+
+    for ins in instrs:
+        op = ins.op
+        ops = ins.operands
+        if op == "LOAD":
+            d = ops[0].value
+            order_state[d] = "none"
+            reg_type[d] = tbl_types.get(ops[1].value, "ANY")
+        elif op == "FILL":
+            d = ops[0].value
+            order_state[d] = "col" if is_ord(ops[2]) else "none"
+            reg_type[d] = op_type(ops[1])
+        elif op == "IOTA":
+            d = ops[0].value
+            order_state[d] = "idx" if is_ord(ops[1]) else "none"
+            reg_type[d] = "INT"
+        elif op == "IDX":
+            d = ops[0].value
+            order_state[d] = "idx" if is_ord(ops[1]) else "none"
+            reg_type[d] = "INT"
+        elif op == "GATHER":
+            d = ops[0].value
+            s_ord = order_state.get(ops[1].value, "none")
+            i_ord = order_state.get(ops[2].value, "none")
+            if i_ord == "idx" or (i_ord == "none" and False):
+                order_state[d] = "col"
+            else:
+                order_state[d] = "none"
+            reg_type[d] = reg_type.get(ops[1].value, "ANY")
+        elif op == "SLICE":
+            d = ops[0].value
+            order_state[d] = order_state.get(ops[1].value, "none")
+            reg_type[d] = reg_type.get(ops[1].value, "ANY")
+        elif op in ("SORT", "TOPK"):
+            d = ops[0].value
+            order_state[d] = "idx"
+            reg_type[d] = "INT"
+        elif op in ("NLJOIN", "HJOIN"):
+            li, ri = ops[0].value, ops[1].value
+            lk_ord = is_ord(ops[2])
+            order_state[li] = "idx" if lk_ord else "none"
+            order_state[ri] = "none"
+            if li == ri:
+                order_state[ri] = "none"
+            reg_type[li] = "INT"
+            reg_type[ri] = "INT"
+        elif op in ("GROUP", "GALL"):
+            d = ops[0].value
+            order_state[d] = "none"
+            reg_type[d] = "GROUP"
+        elif op in ("GID", "GFIRST", "GCOUNT", "GCOUNTV"):
+            d = ops[0].value
+            order_state[d] = "none"
+            reg_type[d] = "INT"
+        elif op == "GSUM":
+            d = ops[0].value
+            order_state[d] = "none"
+            st = op_type(ops[2])
+            reg_type[d] = st if st in ("INT", "NUM") else "NUMERIC"
+        elif op in ("GMIN", "GMAX"):
+            d = ops[0].value
+            order_state[d] = "none"
+            reg_type[d] = op_type(ops[2])
+        elif op in ("ADD", "SUB", "MUL"):
+            d = ops[0].value
+            order_state[d] = "col" if any(is_ord(o) for o in ops[1:]) else "none"
+            t1, t2 = op_type(ops[1]), op_type(ops[2])
+            if t1 == "INT" and t2 == "INT":
+                reg_type[d] = "INT"
+            elif t1 == "NUM" or t2 == "NUM":
+                reg_type[d] = "NUM"
+            else:
+                reg_type[d] = "NUMERIC"
+        elif op == "DIV":
+            d = ops[0].value
+            order_state[d] = "col" if any(is_ord(o) for o in ops[1:]) else "none"
+            reg_type[d] = "NUM"
+        elif op in ("IDIV", "MOD", "WRAP", "TRUNC", "LEN", "YEAR", "MONTH", "DAY", "DOW", "DATEDIFF"):
+            d = ops[0].value
+            order_state[d] = "col" if any(is_ord(o) for o in ops[1:]) else "none"
+            reg_type[d] = "INT"
+        elif op == "NEG":
+            d = ops[0].value
+            order_state[d] = "col" if is_ord(ops[1]) else "none"
+            reg_type[d] = op_type(ops[1])
+        elif op in ("EQ", "NE", "LT", "LE", "GT", "GE", "IS", "AND", "OR", "NOT", "ISNULL"):
+            d = ops[0].value
+            order_state[d] = "col" if any(is_ord(o) for o in ops[1:]) else "none"
+            reg_type[d] = "BOOL"
+        elif op in ("UPPER", "RTRIM", "TRIM", "LEFT", "SUBSTR", "CAT", "NULLIFE"):
+            d = ops[0].value
+            order_state[d] = "col" if any(is_ord(o) for o in ops[1:]) else "none"
+            reg_type[d] = "STR"
+        elif op == "DATEADD":
+            d = ops[0].value
+            order_state[d] = "col" if is_ord(ops[1]) else "none"
+            reg_type[d] = "DATE"
+        elif op == "NVL":
+            d = ops[0].value
+            order_state[d] = "col" if any(is_ord(o) for o in ops[1:]) else "none"
+            t1, t2 = op_type(ops[1]), op_type(ops[2])
+            if t1 == "NULL":
+                reg_type[d] = t2
+            elif t2 == "NULL" or t1 == t2:
+                reg_type[d] = t1
+            elif {t1, t2} == {"INT", "NUM"}:
+                reg_type[d] = "NUM"
+            else:
+                reg_type[d] = "ANY"
+        elif op == "IF":
+            d = ops[0].value
+            order_state[d] = "col" if any(is_ord(o) for o in ops[1:]) else "none"
+            t1, t2 = op_type(ops[2]), op_type(ops[3])
+            if t1 == "NULL":
+                reg_type[d] = t2
+            elif t2 == "NULL" or t1 == t2:
+                reg_type[d] = t1
+            elif {t1, t2} == {"INT", "NUM"}:
+                reg_type[d] = "NUM"
+            else:
+                reg_type[d] = "ANY"
+        elif op == "NULLIF":
+            d = ops[0].value
+            order_state[d] = "col" if any(is_ord(o) for o in ops[1:]) else "none"
+            reg_type[d] = op_type(ops[1])
+        elif op == "OUT":
+            req_order = any(order_state.get(o.value, "none") != "none" for o in ops)
+            out_types = [reg_type.get(o.value, "ANY") for o in ops]
+            return req_order, out_types
+    return False, []
+
+
+def _to_decimal(v: Any, col_type: str) -> Optional[Decimal]:
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return Decimal(v)
+    if isinstance(v, str):
+        if col_type in ("STR", "DATE", "BOOL"):
+            return None
+        if col_type in ("INT", "NUM", "NUMERIC"):
+            try:
+                return Decimal(v)
+            except InvalidOperation:
+                return None
+        # ANY: check if it looks like INT (>64-bit) or NUM
+        if NUM_DEC_RE.match(v):
+            try:
+                return Decimal(v)
+            except InvalidOperation:
+                return None
+    return None
+
+
+def cells_match(a: Any, b: Any, col_type: str) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if col_type in ("STR", "DATE", "BOOL"):
+        return type(a) is str and type(b) is str and a == b
+    da = _to_decimal(a, col_type)
+    db = _to_decimal(b, col_type)
+    if da is not None and db is not None:
+        if da == 0 and db == 0:
+            return True
+        scale = max(abs(da), abs(db))
+        return abs(da - db) <= REL_TOL * scale
+    return type(a) is type(b) and a == b
+
+
+def rows_match(r1: List[Any], r2: List[Any], col_types: List[str]) -> bool:
+    return all(cells_match(a, b, ct) for a, b, ct in zip(r1, r2, col_types))
+
+
+def _canonical_sort_key(row: List[Any], col_types: List[str]) -> Tuple[Any, ...]:
+    key = []
+    for v, ct in zip(row, col_types):
+        if v is None:
+            key.append((0, ""))
+        elif isinstance(v, bool):
+            key.append((1, 1 if v else 0))
+        else:
+            d = _to_decimal(v, ct)
+            if d is not None:
+                # Bucket floats loosely for ordering; tie-matching handles boundary jitter
+                key.append((2, float(d)))
+            else:
+                key.append((3, str(v)))
+    return tuple(key)
+
+
+def compare_outputs(
+    orig_out: Dict[str, Any],
+    opt_out: Dict[str, Any],
+    ordered: bool,
+    col_types: List[str],
+) -> Optional[str]:
+    if orig_out["ncols"] != opt_out["ncols"]:
+        return f"ncols mismatch: {orig_out['ncols']} vs {opt_out['ncols']}"
+    r_orig = orig_out["rows"]
+    r_opt = opt_out["rows"]
+    if len(r_orig) != len(r_opt):
+        return f"row count mismatch: {len(r_orig)} vs {len(r_opt)}"
+    if not r_orig:
+        return None
+    if ordered:
+        for i, (a, b) in enumerate(zip(r_orig, r_opt)):
+            if not rows_match(a, b, col_types):
+                return f"ordered row {i} mismatch: {a} vs {b}"
+        return None
+
+    # Unordered multiset comparison
+    s_orig = sorted(r_orig, key=lambda r: _canonical_sort_key(r, col_types))
+    s_opt = sorted(r_opt, key=lambda r: _canonical_sort_key(r, col_types))
+    mismatches: List[int] = []
+    for i, (a, b) in enumerate(zip(s_orig, s_opt)):
+        if not rows_match(a, b, col_types):
+            mismatches.append(i)
+    if not mismatches:
+        return None
+
+    # Handle edge case where 1e-6 tolerance flips sort order between two nearly-equal rows
+    if len(mismatches) <= 200:
+        used = [False] * len(s_opt)
+        for i in range(len(s_orig)):
+            if i not in mismatches:
+                used[i] = True
+        unmatched_orig = [s_orig[i] for i in mismatches]
+        unmatched_opt_idx = [i for i in mismatches]
+        for ro in unmatched_orig:
+            found = False
+            for j in unmatched_opt_idx:
+                if not used[j] and rows_match(ro, s_opt[j], col_types):
+                    used[j] = True
+                    found = True
+                    break
+            if not found:
+                return f"unordered multiset mismatch (example orig row: {ro})"
+        return None
+    i0 = mismatches[0]
+    return f"unordered multiset mismatch at sorted idx {i0}: {s_orig[i0]} vs {s_opt[i0]}"
+
+
+# ---------------------------------------------------------------------------
+# Test case builders: examples + adversarial schema variants + edge cases + fuzz
+# ---------------------------------------------------------------------------
+
+def build_example_adversarial_datasets(
+    base_data: Dict[str, Any], base_schema: Dict[str, Any]
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Generate datasets that strictly obey examples/schema.json constraints while breaking stats."""
+    datasets: List[Tuple[str, Dict[str, Any]]] = []
+
+    # 1. All tables empty (0 rows) - satisfies all constraints!
+    empty_data: Dict[str, Any] = {}
+    for tname, tobj in base_data.items():
+        tcopy = {k: copy.deepcopy(v) for k, v in tobj.items() if k != "rows"}
+        tcopy["rows"] = []
+        empty_data[tname] = tcopy
+    datasets.append(("examples_empty", empty_data))
+
+    # 2. Stats-breaking valid dataset: NULLs in all nullable cols, boundary checks, duplicates, unsorted
+    adv = copy.deepcopy(base_data)
+    # regions: duplicate r_code (no key constraint on regions!), mixed case/spaces
+    adv["regions"]["rows"] = [
+        ["west", "West Coast"],
+        ["west", "West Duplicate"],
+        ["CENTRAL", "Central Upper"],
+        ["central ", "Central Trailing"],
+        [None, None],
+    ]
+    # customers: no key/not_null constraints on customers! Add NULLs, duplicates, boundary dates/nums
+    adv["customers"]["rows"] = [
+        [1, "Ann", "central", "2024-01-01", None],
+        [1, "Ann2", "central ", "2023-06-15", "0.00"],
+        [2, None, "WEST", None, "-500.25"],
+        [None, "NullId", None, "2020-01-01", "999999.99"],
+    ]
+    # orders: key is o_id, no not_null/check on other cols! Add NULL o_amt/o_date/o_status/o_qty, negative o_amt, trailing spaces
+    adv["orders"]["rows"] = [
+        [100, 1, "2023-07-15", None, None, "open ", None],
+        [101, 1, "2023-07-01", "1000.00", 5, "OPEN", "rush"],
+        [102, 2, "2024-05-01", "800.00", 10, "", ""],
+        [103, 99, None, "-10.50", 0, None, "fragile"],
+        [104, 1, "2023-07-31", "500.00", 5, "open  ", "gift"],
+        [105, 1, "2023-07-10", "500.00", 12, "shipped", None],
+        [106, 1, "2023-07-11", "500.00", 5, "Open", None],
+        [107, 1, "2023-07-12", "500.00", 5, "OPEN ", None],
+        [108, 1, "2024-02-02", "750.00", 1, "closed", None],
+        [109, 1, "2024-02-03", "750.01", 500, "closed", None],
+    ]
+    # categories: key k_id, not_null k_name, refs k_parent -> categories.k_id
+    adv["categories"]["rows"] = [
+        [10, "Kitchen ", None],
+        [11, "KITCHEN", 10],
+        [12, "Garden", 10],
+    ]
+    # suppliers: key s_id, check s_rating [1, 5]
+    adv["suppliers"]["rows"] = [
+        [1, "SupA", "central", 1],
+        [2, "SupB", "west", 5],
+    ]
+    # products: key p_id, not_null [p_cat, p_price], refs p_cat->k_id, p_supp->s_id, check p_price [0.01, 9999.99]
+    adv["products"]["rows"] = [
+        [500, None, 10, 1, "0.01", None],  # p_name IS nullable!
+        [501, "Pot", 11, 2, "9999.99", "2024-01-01"],
+        [502, "Spade", 12, None, "10.00", "2023-01-01"],
+    ]
+    # lines: key [l_order, l_no], not_null [l_prod, l_qty], refs l_order->o_id, l_prod->p_id, check l_no [1,50], l_qty [1,500], l_disc [0, 0.5], sorted [l_order, l_no]
+    adv["lines"]["rows"] = [
+        [100, 1, 500, 1, None, "0"],
+        [100, 2, 501, 500, "10.00", "0.5"],
+        [101, 1, 500, 2, "50.00", "0.10"],
+        [101, 2, 501, 3, "50.00", "0.25"],
+        [101, 50, 501, 1, "50.00", "0"],
+        [102, 1, 500, 5, "100.00", None],
+        [109, 1, 501, 10, "20.00", "0.0"],
+        [109, 2, 502, 20, "30.00", "0.50"],
+    ]
+    # payments: key y_id, not_null [y_order, y_amt], refs y_order->o_id, check y_amt [0.01, null]
+    adv["payments"]["rows"] = [
+        [1, 100, None, "0.01", "card "],
+        [2, 100, "2023-07-15", "50.00", "CARD"],
+        [3, 101, "2023-07-01", "100.00", "cash"],
+        [4, 109, "2024-02-03", "250.00", None],
+    ]
+    # Ensure adversarial dataset actually passes bin/minivm/minivm_ref constraint check
+    minivm_ref.load_tables(adv)
+    datasets.append(("examples_adversarial", adv))
+
+    return datasets
+
+
+def build_edge_case_tests() -> List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]]:
+    """Return list of (name, program_text, data_obj, schema_obj)."""
+    cases: List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]] = []
+
+    def add(name: str, prog: str, data: Dict[str, Any]) -> None:
+        schema = minivm_ref.compute_schema(data)
+        cases.append((name, prog, data, schema))
+
+    # 1. Three-valued logic + IF with NULL condition + NULLIF/NULLIFE + NVL
+    d1 = {
+        "t": {
+            "columns": [
+                {"name": "id", "type": "INT"},
+                {"name": "a", "type": "INT"},
+                {"name": "b", "type": "NUM"},
+                {"name": "s", "type": "STR"},
+            ],
+            "rows": [
+                [1, 1, "1.00", ""],
+                [2, None, "1.0", " "],
+                [3, 2, None, "abc"],
+                [4, None, None, None],
+            ],
+        }
+    }
+    add(
+        "logic_nulls_if_nvl",
+        """LOAD id, t.id
+LOAD a, t.a
+LOAD b, t.b
+LOAD s, t.s
+EQ eqab, a, b
+IS isab, a, b
+AND a1, eqab, FALSE
+OR o1, eqab, TRUE
+NOT n1, eqab
+ISNULL isn, a
+IF r_if, eqab, a, -99
+NVL r_nvl, a, b
+NULLIF r_nif, a, b
+NULLIFE r_nife, s
+OUT id, eqab, isab, a1, o1, n1, isn, r_if, r_nvl, r_nif, r_nife
+""",
+        d1,
+    )
+
+    # 2. Arithmetic edge cases: IDIV, MOD negative, WRAP, TRUNC, DIV guarded by IDX
+    d2 = {
+        "t": {
+            "columns": [
+                {"name": "id", "type": "INT"},
+                {"name": "x", "type": "INT"},
+                {"name": "y", "type": "INT"},
+                {"name": "z", "type": "NUM"},
+            ],
+            "rows": [
+                [1, -7, 2, "-3.90"],
+                [2, 7, -2, "3.90"],
+                [3, 5, 0, "0.00"],
+                [4, 2147483647, 3, "1.25"],
+                [5, None, 0, None],
+            ],
+        }
+    }
+    add(
+        "arith_guarded_div_and_ops",
+        """LOAD id, t.id
+LOAD x, t.x
+LOAD y, t.y
+LOAD z, t.z
+NE nz, y, 0
+IDX idx, nz
+GATHER idf, id, idx
+GATHER xf, x, idx
+GATHER yf, y, idx
+GATHER zf, z, idx
+DIV d1, xf, yf
+IDIV d2, xf, yf
+MOD m1, xf, yf
+NEG ng, zf
+ADD big, xf, 10
+WRAP wr, big
+TRUNC tr, zf
+ADD sm, xf, zf
+OUT idf, d1, d2, m1, ng, wr, tr, sm
+""",
+        d2,
+    )
+
+    # 3. Strings: Unicode UPPER ('straße'), RTRIM vs TRIM (tabs!), LEFT, SUBSTR, LEN, CAT
+    d3 = {
+        "t": {
+            "columns": [{"name": "s", "type": "STR"}],
+            "rows": [["straße"], ["  hi \t "], ["Zoë"], [""], [None]],
+        }
+    }
+    add(
+        "strings_unicode_and_spaces",
+        """LOAD s, t.s
+UPPER u, s
+RTRIM rt, s
+TRIM tr, s
+LEFT lf, s, 2
+SUBSTR sb, s, 2, 3
+LEN ln, u
+CAT ct, tr, '!'
+OUT u, rt, tr, lf, sb, ln, ct
+""",
+        d3,
+    )
+
+    # 4. Dates + guarded DATEADD (must NOT hoist DATEADD above IDX!)
+    d4 = {
+        "t": {
+            "columns": [{"name": "d", "type": "DATE"}],
+            "rows": [["2024-02-29"], ["9999-12-30"], ["0001-01-01"], [None]],
+        }
+    }
+    add(
+        "dates_guarded_dateadd",
+        """LOAD d, t.d
+YEAR y, d
+LT ok, y, 9999
+IDX idx, ok
+GATHER df, d, idx
+MONTH mo, df
+DAY dy, df
+DOW dw, df
+DATEADD da, df, 10
+DATEDIFF dd, da, df
+OUT df, mo, dy, dw, da, dd
+""",
+        d4,
+    )
+
+    # 5. Joins: NLJOIN with NULLEQ, INT=NUM, duplicate keys, li==ri aliasing
+    d5 = {
+        "l": {
+            "columns": [{"name": "k", "type": "INT"}, {"name": "v", "type": "STR"}],
+            "rows": [[1, "a"], [1, "b"], [None, "n1"], [2, "c"]],
+        },
+        "r": {
+            "columns": [{"name": "k", "type": "NUM"}, {"name": "w", "type": "STR"}],
+            "rows": [["1.00", "x"], ["1.0", "y"], [None, "n2"], [3, "z"]],
+        },
+    }
+    add(
+        "join_nulleq_dups_int_num",
+        """LOAD lk, l.k
+LOAD lv, l.v
+LOAD rk, r.k
+LOAD rw, r.w
+NLJOIN li, ri, lk, rk, NULLEQ
+GATHER ov, lv, li
+GATHER ow, rw, ri
+OUT ov, ow
+""",
+        d5,
+    )
+    add(
+        "join_same_dest_reg_alias",
+        """LOAD lk, l.k
+LOAD rk, r.k
+LOAD rw, r.w
+NLJOIN x, x, lk, rk
+GATHER ow, rw, x
+OUT ow
+""",
+        d5,
+    )
+
+    # 6. Sorting & TOPK: all 4 ASC/DESC x NF/NL combinations, stability, TOPK 0, TOPK > N
+    d6 = {
+        "t": {
+            "columns": [
+                {"name": "id", "type": "INT"},
+                {"name": "k", "type": "INT"},
+                {"name": "s", "type": "STR"},
+            ],
+            "sorted": ["id"],
+            "rows": [
+                [1, 2, "b"],
+                [2, None, "a"],
+                [3, 2, "a"],
+                [4, 1, None],
+                [5, None, "c"],
+            ],
+        }
+    }
+    add(
+        "sort_desc_nl_and_ties",
+        """LOAD id, t.id
+LOAD k, t.k
+LOAD s, t.s
+SORT p, k DESC NL, s ASC NF
+GATHER o1, id, p
+GATHER o2, k, p
+OUT o1, o2
+""",
+        d6,
+    )
+    add(
+        "sort_matches_sorted_constraint_asc_nf",
+        """LOAD id, t.id
+LOAD k, t.k
+SORT p, id ASC NF
+GATHER o1, id, p
+GATHER o2, k, p
+OUT o1, o2
+""",
+        d6,
+    )
+    add(
+        "sort_does_not_match_sorted_if_desc",
+        """LOAD id, t.id
+SORT p, id DESC NF
+GATHER o1, id, p
+OUT o1
+""",
+        d6,
+    )
+    add(
+        "topk_edge_cases",
+        """LOAD id, t.id
+LOAD k, t.k
+TOPK p3, 3, k ASC NF, id DESC NL
+TOPK p0, 0, k ASC NF
+GATHER o1, id, p3
+OUT o1
+""",
+        d6,
+    )
+
+    # 7. Grouping & empty GALL
+    d7_empty = {
+        "t": {
+            "columns": [{"name": "a", "type": "INT"}, {"name": "b", "type": "NUM"}],
+            "rows": [],
+        }
+    }
+    add(
+        "gall_empty_table",
+        """LOAD a, t.a
+LOAD b, t.b
+GALL g, a
+GFIRST f, g
+GCOUNT c, g
+GCOUNTV cv, g, a
+GSUM s, g, b
+GMIN mn, g, a
+GMAX mx, g, a
+OUT f, c, cv, s, mn, mx
+""",
+        d7_empty,
+    )
+
+    d7_grp = {
+        "t": {
+            "columns": [
+                {"name": "k1", "type": "INT"},
+                {"name": "k2", "type": "STR"},
+                {"name": "v", "type": "NUM"},
+            ],
+            "rows": [
+                [1, "x", "1.50"],
+                [1, "x", None],
+                [None, "y", None],
+                [None, "y", None],
+                [2, None, "3.0"],
+            ],
+        }
+    }
+    add(
+        "group_null_keys_and_aggs",
+        """LOAD k1, t.k1
+LOAD k2, t.k2
+LOAD v, t.v
+GROUP g, k1, k2
+GFIRST f, g
+GATHER ok1, k1, f
+GATHER ok2, k2, f
+GCOUNT c, g
+GCOUNTV cv, g, v
+GSUM s, g, v
+GMIN mn, g, v
+GMAX mx, g, v
+OUT ok1, ok2, c, cv, s, mn, mx
+""",
+        d7_grp,
+    )
+
+    # 8. Stats deception test: stats say nulls=0, min=10, max=10, distinct=1;
+    #    data2 has same schema constraints (none!) but different stats-violating values.
+    d8_schema_src = {
+        "t": {
+            "columns": [
+                {"name": "id", "type": "INT"},
+                {"name": "x", "type": "INT"},
+            ],
+            "rows": [[1, 10], [2, 10]],
+        }
+    }
+    d8_actual = {
+        "t": {
+            "columns": [
+                {"name": "id", "type": "INT"},
+                {"name": "x", "type": "INT"},
+            ],
+            "rows": [[1, None], [2, -5], [3, 100], [4, 10]],
+        }
+    }
+    cases.append((
+        "stats_deception_check",
+        """LOAD id, t.id
+LOAD x, t.x
+ISNULL isn, x
+NVL nv, x, -1
+GE ge10, x, 10
+EQ m, x, 10
+IDX i, m
+GATHER oid, id, i
+GATHER ox, x, i
+OUT oid, ox
+""",
+        d8_actual,
+        minivm_ref.compute_schema(d8_schema_src),
+    ))
+    cases.append((
+        "stats_deception_isnull_out",
+        """LOAD id, t.id
+LOAD x, t.x
+ISNULL isn, x
+NVL nv, x, -1
+GE ge10, x, 10
+OUT id, isn, nv, ge10
+""",
+        d8_actual,
+        minivm_ref.compute_schema(d8_schema_src),
+    ))
+
+    # 9. Constraints exploitation safety test: not_null + check + key + refs
+    d9 = {
+        "dim": {
+            "columns": [{"name": "dk", "type": "INT"}, {"name": "dval", "type": "STR"}],
+            "key": ["dk"],
+            "not_null": ["dval"],
+            "rows": [[1, "one"], [2, "two"]],
+        },
+        "fact": {
+            "columns": [
+                {"name": "fk", "type": "INT"},
+                {"name": "amt", "type": "INT"},
+                {"name": "opt_fk", "type": "INT"},
+            ],
+            "not_null": ["fk", "amt"],
+            "refs": {"fk": "dim.dk", "opt_fk": "dim.dk"},
+            "check": {"amt": [1, 100]},
+            "rows": [[1, 10, None], [2, 50, 1], [1, 100, 2]],
+        },
+    }
+    add(
+        "constraints_check_not_null_refs",
+        """LOAD fk, fact.fk
+LOAD amt, fact.amt
+LOAD ofk, fact.opt_fk
+LOAD dk, dim.dk
+LOAD dval, dim.dval
+GE c1, amt, 1
+LE c2, amt, 100
+AND c3, c1, c2
+IDX i1, c3
+GATHER fk1, fk, i1
+GATHER ofk1, ofk, i1
+HJOIN l1, r1, fk1, dk
+GATHER a1, fk1, l1
+GATHER a2, dval, r1
+OUT a1, a2
+""",
+        d9,
+    )
+
+    # 10. Nullable FK with refs MUST still filter out NULL rows on join
+    add(
+        "nullable_refs_join_must_drop_nulls",
+        """LOAD ofk, fact.opt_fk
+LOAD amt, fact.amt
+LOAD dk, dim.dk
+LOAD dval, dim.dval
+NLJOIN li, ri, ofk, dk
+GATHER oa, amt, li
+GATHER od, dval, ri
+OUT oa, od
+""",
+        d9,
+    )
+
+    # 11. Error program test: original errors -> optimizer may do anything
+    d11 = {
+        "t": {
+            "columns": [{"name": "d", "type": "DATE"}],
+            "rows": [["2024-01-01"]],
+        }
+    }
+    add(
+        "error_program_allowed_anything",
+        """LOAD d, t.d
+GT m, d, 5
+OUT m
+""",
+        d11,
+    )
+
+    # 12. FILL / IOTA / SLICE / register overwrite
+    add(
+        "fill_iota_slice_overwrite",
+        """LOAD a, fact.amt
+FILL z, 'ok', a
+IOTA i, a
+SLICE i, i, 2
+GATHER r, z, i
+GATHER a, a, i
+OUT r, a
+""",
+        d9,
+    )
+
+    # 13. Dead SORT that does NOT feed OUT + SORT before TOPK
+    add(
+        "dead_sort_and_topk_via_slice",
+        """LOAD id, t.id
+LOAD k, t.k
+LOAD s, t.s
+SORT dead, k DESC NF
+SORT p, k ASC NL, id ASC NF
+GATHER o1, id, p
+GATHER o2, s, p
+IOTA io, o1
+SLICE sl, io, 2
+GATHER r1, o1, sl
+GATHER r2, o2, sl
+OUT r1, r2
+""",
+        d6,
+    )
+
+    return cases
+
+
+def generate_random_tests(seed: int = 20261204, count: int = 20) -> List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]]:
+    rng = random.Random(seed)
+    cases: List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]] = []
+
+    for idx in range(count):
+        nrows_a = rng.choice([0, 1, 5, 12, 20])
+        nrows_b = rng.choice([0, 2, 6])
+        rows_a = []
+        used_ids = set()
+        for r in range(nrows_a):
+            aid = r + 1
+            used_ids.add(aid)
+            aval = None if rng.random() < 0.2 else rng.randint(-10, 20)
+            anum = None if rng.random() < 0.15 else f"{rng.randint(1, 50)}.{rng.randint(0, 99):02d}"
+            astr = None if rng.random() < 0.2 else rng.choice(["alpha", "ALPHA ", " beta", "", "gamma"])
+            adate = f"202{rng.randint(0,4)}-{rng.randint(1,12):02d}-{rng.randint(1,28):02d}"
+            rows_a.append([aid, aval, anum, astr, adate])
+
+        rows_b = []
+        for r in range(nrows_b):
+            bid = r + 1
+            bval = rng.randint(1, 3)
+            bstr = rng.choice(["X", "Y", "Z"])
+            rows_b.append([bid, bval, bstr])
+
+        data = {
+            "ta": {
+                "columns": [
+                    {"name": "id", "type": "INT"},
+                    {"name": "val", "type": "INT"},
+                    {"name": "num", "type": "NUM"},
+                    {"name": "txt", "type": "STR"},
+                    {"name": "dt", "type": "DATE"},
+                ],
+                "key": ["id"],
+                "not_null": ["dt"],
+                "rows": rows_a,
+            },
+            "tb": {
+                "columns": [
+                    {"name": "bid", "type": "INT"},
+                    {"name": "grp", "type": "INT"},
+                    {"name": "lbl", "type": "STR"},
+                ],
+                "key": ["bid"],
+                "rows": rows_b,
+            },
+        }
+        schema = minivm_ref.compute_schema(data)
+
+        # Build varied valid query patterns
+        lines = [
+            "LOAD id, ta.id",
+            "LOAD val, ta.val",
+            "LOAD num, ta.num",
+            "LOAD txt, ta.txt",
+            "LOAD dt, ta.dt",
+            "LOAD bid, tb.bid",
+            "LOAD lbl, tb.lbl",
+        ]
+        # Filter on ta
+        thr = rng.randint(-5, 10)
+        lines.append(f"GE f1, val, {thr}")
+        lines.append("NULLIFE s1, txt")
+        lines.append("RTRIM s2, s1")
+        lines.append("UPPER s3, s2")
+        lines.append("IS f2, s3, 'ALPHA'")
+        if rng.random() < 0.5:
+            lines.append("AND f3, f1, f2")
+        else:
+            lines.append("OR f3, f1, f2")
+        lines.append("IDX w, f3")
+        lines.append("GATHER wid, id, w")
+        lines.append("GATHER wval, val, w")
+        lines.append("GATHER wnum, num, w")
+        lines.append("GATHER wtxt, txt, w")
+
+        # Join with tb
+        j_op = rng.choice(["NLJOIN", "HJOIN"])
+        lines.append(f"{j_op} li, ri, wid, bid")
+        lines.append("GATHER jid, wid, li")
+        lines.append("GATHER jval, wval, li")
+        lines.append("GATHER jnum, wnum, li")
+        lines.append("GATHER jlbl, lbl, ri")
+
+        if rng.random() < 0.5:
+            # Group & agg & sort
+            lines.append("GROUP g, jlbl")
+            lines.append("GFIRST gf, g")
+            lines.append("GATHER glbl, jlbl, gf")
+            lines.append("GCOUNT gcnt, g")
+            lines.append("GSUM gsum, g, jnum")
+            lines.append("SORT sp, gcnt DESC NL, glbl ASC NF")
+            lines.append("GATHER o1, glbl, sp")
+            lines.append("GATHER o2, gcnt, sp")
+            lines.append("GATHER o3, gsum, sp")
+            lines.append("OUT o1, o2, o3")
+        else:
+            # Element-wise + optional TOPK/SLICE
+            lines.append("NVL nv, jval, 0")
+            lines.append("MUL pr, nv, jnum")
+            if rng.random() < 0.5:
+                k = rng.randint(0, 5)
+                lines.append(f"SORT sp, pr DESC NL, jid ASC NF")
+                lines.append("GATHER o1, jid, sp")
+                lines.append("GATHER o2, pr, sp")
+                lines.append("IOTA io, o1")
+                lines.append(f"SLICE sl, io, {k}")
+                lines.append("GATHER r1, o1, sl")
+                lines.append("GATHER r2, o2, sl")
+                lines.append("OUT r1, r2")
+            else:
+                lines.append("OUT jid, pr, jlbl")
+
+        cases.append((f"rand_{idx:02d}", "\n".join(lines) + "\n", data, schema))
+
+    return cases
+
+
+def main(argv: List[str]) -> int:
+    args = argv[1:]
+    verbose = False
+    force_ref = False
+    pos: List[str] = []
+    for a in args:
+        if a in ("-v", "--verbose"):
+            verbose = True
+        elif a == "--ref-vm":
+            force_ref = True
+        else:
+            pos.append(a)
+
+    if len(pos) != 1:
+        sys.stderr.write("usage: evaluate OPTIMIZER [-v] [--ref-vm]\n")
+        return 2
+
+    optimizer = pos[0]
+    t_start = time.monotonic()
+    vm = VMRunner(force_ref=force_ref)
+    if vm.use_ref:
+        sys.stderr.write(f"[evaluate] using minivm_ref ({vm.fallback_reason})\n")
+
+    test_items: List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]] = []
+
+    # Load examples if present
+    ex_dir = ROOT_DIR / "examples"
+    ex_schema_path = ex_dir / "schema.json"
+    ex_data_path = ex_dir / "data.json"
+    ex_progs_dir = ex_dir / "programs"
+    if ex_schema_path.exists() and ex_data_path.exists() and ex_progs_dir.exists():
+        ex_schema = json.loads(ex_schema_path.read_text(encoding="utf-8"))
+        ex_data = json.loads(ex_data_path.read_text(encoding="utf-8"))
+        adv_datasets = build_example_adversarial_datasets(ex_data, ex_schema)
+        for p in sorted(ex_progs_dir.glob("*.mini")):
+            ptext = p.read_text(encoding="utf-8")
+            test_items.append((f"example_{p.stem}", ptext, ex_data, ex_schema))
+            for dname, dobj in adv_datasets:
+                test_items.append((f"{p.stem}_{dname}", ptext, dobj, ex_schema))
+
+    test_items.extend(build_edge_case_tests())
+    test_items.extend(generate_random_tests())
+
+    defects: List[str] = []
+    total_orig_cycles = 0
+    total_opt_cycles = 0
+    checked = 0
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        # Cache optimized programs by (prog_text, schema_id) to save time when running same query on multiple datasets
+        opt_cache: Dict[Tuple[str, str], Tuple[bool, str, float, str]] = {}
+
+        for name, prog_text, data_obj, schema_obj in test_items:
+            if time.monotonic() - t_start > TOTAL_BUDGET_SEC:
+                sys.stderr.write(f"[evaluate] stopping early near 2-minute budget after {checked} checks\n")
+                break
+            checked += 1
+
+            schema_key = json.dumps(schema_obj, sort_keys=True, separators=(",", ":"))
+            cache_key = (prog_text, schema_key)
+            if cache_key not in opt_cache:
+                opt_cache[cache_key] = run_optimizer(optimizer, prog_text, schema_obj, tmp)
+            opt_ok_cmd, opt_prog, opt_time, opt_err = opt_cache[cache_key]
+
+            orig_ok, orig_res, orig_err = vm.run(prog_text, data_obj, tmp)
+            if not orig_ok:
+                # "If the input program errors, anything goes"
+                if verbose:
+                    print(f"PASS {name} (original errored: {orig_err})")
+                continue
+
+            if not opt_ok_cmd:
+                msg = f"DEFECT {name}: optimizer failed ({opt_err})"
+                defects.append(msg)
+                print(msg)
+                continue
+
+            opt_ok_vm, opt_res, opt_vm_err = vm.run(opt_prog, data_obj, tmp)
+            if not opt_ok_vm:
+                msg = f"DEFECT {name}: optimized program errored ({opt_vm_err})"
+                defects.append(msg)
+                print(msg)
+                continue
+
+            assert orig_res is not None and opt_res is not None
+            try:
+                req_order, col_types = infer_program_order_and_types(prog_text, schema_obj)
+            except Exception:
+                req_order, col_types = True, ["ANY"] * orig_res["ncols"]
+
+            diff = compare_outputs(orig_res, opt_res, req_order, col_types)
+            if diff is not None:
+                msg = f"DEFECT {name}: {diff}"
+                defects.append(msg)
+                print(msg)
+                continue
+
+            c_orig = orig_res["cycles"]
+            c_opt = opt_res["cycles"]
+            total_orig_cycles += c_orig
+            total_opt_cycles += c_opt
+            if verbose:
+                ratio = (c_opt / c_orig) if c_orig else 1.0
+                print(f"PASS {name}: {c_orig} -> {c_opt} cycles ({ratio:.2%}) [{opt_time*1000:.1f}ms]")
+
+    elapsed = time.monotonic() - t_start
+    if defects:
+        print(f"FAILED: {len(defects)} defect(s) found across {checked} checks in {elapsed:.2f}s")
+        return 1
+    pct = (1.0 - total_opt_cycles / total_orig_cycles) * 100.0 if total_orig_cycles else 0.0
+    print(
+        f"OK: {checked} checks passed with 0 defects in {elapsed:.2f}s "
+        f"(total cycles: {total_orig_cycles} -> {total_opt_cycles}, {pct:.1f}% reduction)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
