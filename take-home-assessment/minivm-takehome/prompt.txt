@@ -1,0 +1,35 @@
+We are working on the Snowflake MiniVM take-home assignment in the current directory.
+Start by reading `minivm-onepager.pdf` and `docs/README.md` (along with the files in `docs/`, `examples/`, and `bin/`).
+
+### Goal & Language
+Build `./optimize` and `./evaluate` in **Python 3** (preferring the standard library so startup is fast and dependency-free), along with the required documentation and raw session/git artifacts.
+
+### Key Requirements from the PDF
+1. **`./optimize program.mini schema.json`**:
+   - Prints an optimized MiniVM program to `stdout`.
+   - Must match the original program's results on **any** data conforming to the tables, constraints, and stats in `schema.json`.
+   - Row order does not matter unless the input program specifies it (`SORT` / `TOPK` feeding `OUT`).
+   - Numbers must agree within **`1e-6` relative** error.
+   - If the input program errors, anything goes.
+   - Must run in **at most 1 second** per program.
+
+2. **`./evaluate OPTIMIZER`**:
+   - Tests any optimizer binary/script with the same interface as `./optimize`, using `bin/minivm`.
+   - Exits `0` if no defects are found; exits non-zero if any defect is found.
+   - A defect is an optimized program whose results differ by the rules above (or fails/times out when the original succeeds).
+   - Must run in **at most 2 minutes**.
+
+3. **Submission & Process Artifacts**:
+   - Commit incrementally to `git` as we go (initialize git if not already initialized).
+   - Keep all code, scripts, prompts, docs, logs, and raw, unedited agent session files in the repo.
+   - Do **not** include binary files (such as `bin/minivm*`) in the final submission bundle, while ensuring `./optimize` and `./evaluate` run as-is when `bin/minivm` is present.
+   - Create a written plan file (e.g., `PLAN.md`) answering: *what would you do with a few days and unlimited compute and tokens?*
+   - Track which AI models were used, approximate token counts, and estimated spend (e.g., in `AI_USAGE.md`).
+
+### Suggested Execution Order
+1. Initialize git (if needed), verify `bin/minivm` works on `examples/`, and inspect the MiniVM docs and example queries.
+2. Build `./evaluate` first and validate it on `examples/` plus synthetic edge-case datasets and a negative (buggy optimizer) test case.
+3. Build `./optimize` with clean, fast passes (DCE, CSE, constant/constraint folding using `schema.json`, `NLJOIN` -> `HJOIN` / join ordering, sort/`TOPK` and group optimizations) and verify zero defects and clear cycle reductions with `./evaluate ./optimize`.
+4. Draft `PLAN.md` and `AI_USAGE.md`, copy raw agent session logs into the workspace, and verify everything runs cleanly.
+
+Begin by inspecting the workspace files and summarizing what you find before making edits.
