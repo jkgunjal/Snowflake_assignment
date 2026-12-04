@@ -621,10 +621,15 @@ def run_dce(prog: SSAProgram) -> bool:
                     live_vals.add(a.value[0])
 
     changed = False
+    new_instrs: List[SSAInstr] = []
     for ins in prog.instrs:
-        if not ins.dead and ins.id not in live_ids:
-            ins.dead = True
-            changed = True
+        if not ins.dead:
+            if ins.id not in live_ids:
+                ins.dead = True
+                changed = True
+            else:
+                new_instrs.append(ins)
+    prog.instrs = new_instrs
     return changed
 
 
@@ -747,10 +752,27 @@ def fold_and_cse(prog: SSAProgram) -> bool:
     analyze(prog)
     changed = False
     cse_table: Dict[Tuple[Any, ...], int] = {}
+    remap: Dict[int, int] = {}
+
+    def resolve(v: int) -> int:
+        while v in remap:
+            v = remap[v]
+        return v
 
     for ins in prog.instrs:
         if ins.dead:
             continue
+        if remap:
+            for a in ins.args:
+                if a.kind == "val":
+                    a.value = resolve(a.value)
+                elif a.kind == "sort_key":
+                    sv, desc, nf = a.value
+                    a.value = (resolve(sv), desc, nf)
+            if ins.op == "OUT":
+                prog.out_args = [a.value for a in ins.args]
+                continue
+
         op = ins.op
         args = ins.args
 
@@ -772,13 +794,13 @@ def fold_and_cse(prog: SSAProgram) -> bool:
         elif op == "NVL":
             a, b = args[0], args[1]
             if a.kind == "val" and prog.val_def[a.value].not_null:
-                prog.replace_uses(ins.dests[0], a.value)
+                remap[ins.dests[0]] = a.value
                 ins.dead = True
                 changed = True
                 continue
             if a.kind == "val" and prog.val_def[a.value].const_lit == (True, None):
                 if b.kind == "val":
-                    prog.replace_uses(ins.dests[0], b.value)
+                    remap[ins.dests[0]] = b.value
                     ins.dead = True
                     changed = True
                     continue
@@ -794,17 +816,17 @@ def fold_and_cse(prog: SSAProgram) -> bool:
             if c_const is not None:
                 cv = c_const[1]
                 if cv == ("BOOL", True) and a.kind == "val":
-                    prog.replace_uses(ins.dests[0], a.value)
+                    remap[ins.dests[0]] = a.value
                     ins.dead = True
                     changed = True
                     continue
                 if cv in (("BOOL", False), None) and b.kind == "val":
-                    prog.replace_uses(ins.dests[0], b.value)
+                    remap[ins.dests[0]] = b.value
                     ins.dead = True
                     changed = True
                     continue
             if a.kind == "val" and b.kind == "val" and a.value == b.value and c.kind == "val" and prog.val_def[c.value].typ == "BOOL":
-                prog.replace_uses(ins.dests[0], a.value)
+                remap[ins.dests[0]] = a.value
                 ins.dead = True
                 changed = True
                 continue
@@ -900,17 +922,17 @@ def fold_and_cse(prog: SSAProgram) -> bool:
                     op, args = ins.op, ins.args
                     changed = True
             elif ca == (True, ("BOOL", True)) and b.kind == "val" and tb == "BOOL":
-                prog.replace_uses(ins.dests[0], b.value)
+                remap[ins.dests[0]] = b.value
                 ins.dead = True
                 changed = True
                 continue
             elif cb == (True, ("BOOL", True)) and a.kind == "val" and ta == "BOOL":
-                prog.replace_uses(ins.dests[0], a.value)
+                remap[ins.dests[0]] = a.value
                 ins.dead = True
                 changed = True
                 continue
             elif a.kind == "val" and b.kind == "val" and a.value == b.value and ta == "BOOL":
-                prog.replace_uses(ins.dests[0], a.value)
+                remap[ins.dests[0]] = a.value
                 ins.dead = True
                 changed = True
                 continue
@@ -929,17 +951,17 @@ def fold_and_cse(prog: SSAProgram) -> bool:
                     op, args = ins.op, ins.args
                     changed = True
             elif ca == (True, ("BOOL", False)) and b.kind == "val" and tb == "BOOL":
-                prog.replace_uses(ins.dests[0], b.value)
+                remap[ins.dests[0]] = b.value
                 ins.dead = True
                 changed = True
                 continue
             elif cb == (True, ("BOOL", False)) and a.kind == "val" and ta == "BOOL":
-                prog.replace_uses(ins.dests[0], a.value)
+                remap[ins.dests[0]] = a.value
                 ins.dead = True
                 changed = True
                 continue
             elif a.kind == "val" and b.kind == "val" and a.value == b.value and ta == "BOOL":
-                prog.replace_uses(ins.dests[0], a.value)
+                remap[ins.dests[0]] = a.value
                 ins.dead = True
                 changed = True
                 continue
@@ -957,7 +979,7 @@ def fold_and_cse(prog: SSAProgram) -> bool:
                         op, args = ins.op, ins.args
                         changed = True
                 elif ad.op == "NOT" and ad.args[0].kind == "val" and prog.val_def[ad.args[0].value].typ == "BOOL":
-                    prog.replace_uses(ins.dests[0], ad.args[0].value)
+                    remap[ins.dests[0]] = ad.args[0].value
                     ins.dead = True
                     changed = True
                     continue
@@ -987,7 +1009,7 @@ def fold_and_cse(prog: SSAProgram) -> bool:
             s_def = prog.val_def[s_v]
             i_def = prog.val_def[i_v]
             if i_def.op == "IOTA" and s_def.rowset is not None and s_def.rowset == prog.val_def[i_def.args[0].value].rowset:
-                prog.replace_uses(ins.dests[0], s_v)
+                remap[ins.dests[0]] = s_v
                 ins.dead = True
                 changed = True
                 continue
@@ -1013,7 +1035,7 @@ def fold_and_cse(prog: SSAProgram) -> bool:
             if args[0].kind == "val":
                 sd = prog.val_def[args[0].value]
                 if sd.op == op or (op == "RTRIM" and sd.op == "TRIM"):
-                    prog.replace_uses(ins.dests[0], args[0].value)
+                    remap[ins.dests[0]] = args[0].value
                     ins.dead = True
                     changed = True
                     continue
@@ -1030,12 +1052,12 @@ def fold_and_cse(prog: SSAProgram) -> bool:
         elif op == "CAT":
             a, b = args[0], args[1]
             if b.kind == "lit" and b.value == ("STR", "") and a.kind == "val" and prog.val_def[a.value].typ == "STR":
-                prog.replace_uses(ins.dests[0], a.value)
+                remap[ins.dests[0]] = a.value
                 ins.dead = True
                 changed = True
                 continue
             if a.kind == "lit" and a.value == ("STR", "") and b.kind == "val" and prog.val_def[b.value].typ == "STR":
-                prog.replace_uses(ins.dests[0], b.value)
+                remap[ins.dests[0]] = b.value
                 ins.dead = True
                 changed = True
                 continue
@@ -1076,7 +1098,7 @@ def fold_and_cse(prog: SSAProgram) -> bool:
 
             if key in cse_table:
                 prev_v = cse_table[key]
-                prog.replace_uses(ins.dests[0], prev_v)
+                remap[ins.dests[0]] = prev_v
                 ins.dead = True
                 changed = True
                 continue

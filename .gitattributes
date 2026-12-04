@@ -1,0 +1,4 @@
+optimize text eol=lf
+evaluate text eol=lf
+*.py text eol=lf
+bin/minivm text eol=lf

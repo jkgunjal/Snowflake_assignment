@@ -1677,6 +1677,65 @@ def run_program(program_text: str, data_obj: Dict[str, Any]) -> Dict[str, Any]:
     raise MiniVMError("program did not end with OUT")
 
 
+def compute_schema(data_obj: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute a schema.json dict (constraints + stats) from a table-set dict."""
+    tables = load_tables(data_obj)
+    schema: Dict[str, Any] = {}
+    for tname, tobj in data_obj.items():
+        tl = tname.lower()
+        tbl = tables[tl]
+        entry: Dict[str, Any] = {"columns": tobj["columns"]}
+        for k in ("key", "not_null", "refs", "check", "sorted"):
+            if k in tobj:
+                entry[k] = tobj[k]
+        col_stats: Dict[str, Any] = {}
+        for cdef in tobj["columns"]:
+            cname = cdef["name"]
+            cl = cname.lower()
+            ctype = cdef["type"]
+            vals = tbl.cols[cl]
+            nulls = sum(1 for v in vals if v is None)
+            non_null = [v for v in vals if v is not None]
+            # Sort non-null values using MiniVM Ordering
+            from functools import cmp_to_key
+            sorted_nn = sorted(non_null, key=cmp_to_key(compare_non_null))
+            # Count frequencies by canonical_key
+            freq: Dict[Any, Tuple[Val, int]] = {}
+            for v in sorted_nn:
+                ck = canonical_key(v)
+                if ck in freq:
+                    freq[ck] = (freq[ck][0], freq[ck][1] + 1)
+                else:
+                    freq[ck] = (v, 1)
+            distinct = len(freq)
+            min_v = val_to_json(sorted_nn[0]) if sorted_nn else None
+            max_v = val_to_json(sorted_nn[-1]) if sorted_nn else None
+
+            # common: up to 8 values with count > 1, most frequent first, ties in value order
+            multi = [(cnt, v) for (v, cnt) in freq.values() if cnt > 1]
+            multi.sort(key=cmp_to_key(lambda a, b: (-1 if a[0] > b[0] else (1 if a[0] < b[0] else compare_non_null(a[1], b[1])))))
+            common = [[val_to_json(v), cnt] for cnt, v in multi[:8]]
+
+            st: Dict[str, Any] = {
+                "nulls": nulls,
+                "distinct": distinct,
+                "min": min_v,
+                "max": max_v,
+            }
+            if ctype == "STR":
+                avg_b = round(sum(len(v[1].encode("utf-8")) for v in non_null) / len(non_null), 2) if non_null else 0
+                st["avg_bytes"] = avg_b
+            st["common"] = common
+            if ctype in ("INT", "NUM", "DATE") and sorted_nn:
+                m = len(sorted_nn)
+                hist = [val_to_json(sorted_nn[(i * (m - 1)) // 10]) for i in range(11)]
+                st["histogram"] = hist
+            col_stats[cname] = st
+        entry["stats"] = {"rows": tbl.nrows, "columns": col_stats}
+        schema[tname] = entry
+    return schema
+
+
 def main(argv: List[str]) -> int:
     if len(argv) != 3:
         sys.stderr.write("usage: minivm_ref.py PROGRAM.mini TABLES.json\n")
