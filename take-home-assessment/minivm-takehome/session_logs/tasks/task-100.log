@@ -1,0 +1,11 @@
+[evaluate] using minivm_ref (sh blocked/unavailable ([WinError 2] The system cannot find the file specified))
+OK: 63 checks passed with 0 defects in 3.47s (total cycles: 82739 -> 82739, 0.0% reduction)
+ID=0
+[evaluate] using minivm_ref (sh blocked/unavailable ([WinError 2] The system cannot find the file specified))
+DEFECT stats_deception_isnull_out: unordered multiset mismatch (example orig row: [1, True, -1, None])
+FAILED: 1 defect(s) found across 63 checks in 5.31s
+STATS=1
+[evaluate] using minivm_ref (sh blocked/unavailable ([WinError 2] The system cannot find the file specified))
+DEFECT join_nulleq_dups_int_num: row count mismatch: 5 vs 4
+FAILED: 1 defect(s) found across 63 checks in 3.38s
+NULLEQ=1

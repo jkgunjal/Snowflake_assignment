@@ -1,0 +1,17 @@
+[evaluate] using minivm_ref (sh blocked/unavailable ([WinError 2] The system cannot find the file specified))
+OK: 62 checks passed with 0 defects in 3.73s (total cycles: 82671 -> 82671, 0.0% reduction)
+IDENTITY_EXIT=0
+[evaluate] using minivm_ref (sh blocked/unavailable ([WinError 2] The system cannot find the file specified))
+DEFECT example_q0008: ordered row 0 mismatch: ['shipped', 10, 67] vs ['open', 4, 30]
+DEFECT q0008_examples_adversarial: ordered row 2 mismatch: ['closed', 1, 500] vs ['shipped', 1, 12]
+DEFECT sort_desc_nl_and_ties: ordered row 0 mismatch: [3, 2] vs [1, 2]
+DEFECT sort_does_not_match_sorted_if_desc: ordered row 0 mismatch: [5] vs [1]
+DEFECT dead_sort_and_topk_via_slice: ordered row 0 mismatch: [4, None] vs [1, 'b']
+DEFECT rand_01: ordered row 0 mismatch: ['Z', 2, None] vs ['Y', 1, '5.63']
+DEFECT rand_15: ordered row 0 mismatch: ['X', 2, '38.23'] vs ['Z', 2, '56.61']
+DEFECT rand_17: ordered row 1 mismatch: ['X', 1, '50.30'] vs ['Y', 1, '40.14']
+FAILED: 8 defect(s) found across 62 checks in 3.46s
+BUGGY_SORT_EXIT=1
+[evaluate] using minivm_ref (sh blocked/unavailable ([WinError 2] The system cannot find the file specified))
+OK: 62 checks passed with 0 defects in 5.28s (total cycles: 82671 -> 82671, 0.0% reduction)
+BUGGY_STATS_EXIT=0

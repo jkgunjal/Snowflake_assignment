@@ -1,0 +1,5 @@
+[evaluate] using minivm_ref (sh blocked/unavailable ([WinError 2] The system cannot find the file specified))
+DEFECT example_q0004: optimized program errored (line 8: unset register r9)
+DEFECT q0004_examples_empty: optimized program errored (line 8: unset register r9)
+DEFECT q0004_examples_adversarial: optimized program errored (line 8: unset register r9)
+FAILED: 3 defect(s) found across 63 checks in 10.19s

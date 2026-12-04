@@ -1,0 +1,41 @@
+[evaluate] using minivm_ref (sh blocked/unavailable ([WinError 2] The system cannot find the file specified))
+DEFECT example_q0004: optimizer failed (optimizer exited 1: Traceback (most recent call last):
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\optimize", line 29, in <module>
+    raise SystemExit(main(sys.argv))
+                     ~~~~^^^^^^^^^^
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\optimize", line 23, in main
+    optimized = opt_engine.optimize_program(prog_text, schema_obj)
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\opt_engine.py", line 2601, in optimize_program
+    changed |= push_filters(prog)
+               ~~~~~~~~~~~~^^^^^^
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\opt_engine.py", line 2013, in push_filters
+    j_instrs = {prog.val_def[jv] for jv in j_cands}
+                ~~~~~~~~~~~~^^^^
+TypeError: cannot use 'opt_engine.SSAInstr' as a set element (unhashable type: 'SSAInstr'))
+DEFECT q0004_examples_empty: optimizer failed (optimizer exited 1: Traceback (most recent call last):
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\optimize", line 29, in <module>
+    raise SystemExit(main(sys.argv))
+                     ~~~~^^^^^^^^^^
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\optimize", line 23, in main
+    optimized = opt_engine.optimize_program(prog_text, schema_obj)
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\opt_engine.py", line 2601, in optimize_program
+    changed |= push_filters(prog)
+               ~~~~~~~~~~~~^^^^^^
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\opt_engine.py", line 2013, in push_filters
+    j_instrs = {prog.val_def[jv] for jv in j_cands}
+                ~~~~~~~~~~~~^^^^
+TypeError: cannot use 'opt_engine.SSAInstr' as a set element (unhashable type: 'SSAInstr'))
+DEFECT q0004_examples_adversarial: optimizer failed (optimizer exited 1: Traceback (most recent call last):
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\optimize", line 29, in <module>
+    raise SystemExit(main(sys.argv))
+                     ~~~~^^^^^^^^^^
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\optimize", line 23, in main
+    optimized = opt_engine.optimize_program(prog_text, schema_obj)
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\opt_engine.py", line 2601, in optimize_program
+    changed |= push_filters(prog)
+               ~~~~~~~~~~~~^^^^^^
+  File "C:\Users\DELL\Downloads\take-home-assessment\take-home-assessment\minivm-takehome\opt_engine.py", line 2013, in push_filters
+    j_instrs = {prog.val_def[jv] for jv in j_cands}
+                ~~~~~~~~~~~~^^^^
+TypeError: cannot use 'opt_engine.SSAInstr' as a set element (unhashable type: 'SSAInstr'))
+FAILED: 3 defect(s) found across 63 checks in 10.23s
